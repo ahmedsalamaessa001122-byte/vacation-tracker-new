@@ -1,0 +1,677 @@
+================================================================================
+              نظام إجازات قسم المساحة - المشروع الكامل
+================================================================================
+
+================================================================================
+الجزء 1: قاعدة البيانات - معلومات الاتصال
+================================================================================
+
+النوع: PostgreSQL (Neon)
+الرابط: https://console.neon.tech
+
+DATABASE_URL=postgresql://neondb_owner:PASSWORD@ep-divine-shape-ascb2gpt.c-4.eu-central-1.aws.neon.tech/neondb?sslmode=require
+SETTINGS_PASSWORD=1234
+
+للحصول على كلمة المرور الكاملة:
+1. افتح https://console.neon.tech
+2. سجّل دخول بـ GitHub
+3. اختر مشروع vacation-tracker
+4. اضغط Connection Details
+5. انسخ Connection String
+
+--------------------------------------------------------------------------------
+جداول قاعدة البيانات:
+--------------------------------------------------------------------------------
+
+1. جدول الموظفين (employees):
+CREATE TABLE employees (
+  id SERIAL PRIMARY KEY,
+  name VARCHAR(255) NOT NULL,
+  job_title VARCHAR(255),
+  phone VARCHAR(50),
+  work_cycle INTEGER DEFAULT 12,
+  cycle_type VARCHAR(20) DEFAULT 'fixed',
+  active BOOLEAN DEFAULT true,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+2. جدول الحضور (attendance):
+CREATE TABLE attendance (
+  id SERIAL PRIMARY KEY,
+  employee_id INTEGER NOT NULL,
+  date DATE NOT NULL,
+  status VARCHAR(50) NOT NULL,
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+  UNIQUE(employee_id, date)
+);
+
+3. جدول الإجازات (vacations):
+CREATE TABLE vacations (
+  id SERIAL PRIMARY KEY,
+  employee_id INTEGER NOT NULL,
+  work_days INTEGER NOT NULL,
+  vacation_days INTEGER NOT NULL,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  vacation_start_date DATE,
+  vacation_end_date DATE,
+  status VARCHAR(50) DEFAULT 'مجدولة',
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+================================================================================
+الجزء 2: ملفات المشروع الأساسية
+================================================================================
+
+--- package.json ---
+{
+  "name": "nextjs-postgresql-template",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "17.3.1",
+    "drizzle-orm": "0.45.2",
+    "next": "16.2.6",
+    "pg": "8.20.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.18.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "drizzle-kit": "0.31.10",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.2.6",
+    "postcss": "8.5.8",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3"
+  }
+}
+
+--- .env ---
+DATABASE_URL=postgresql://neondb_owner:PASSWORD@ep-divine-shape-ascb2gpt.c-4.eu-central-1.aws.neon.tech/neondb?sslmode=require
+SETTINGS_PASSWORD=1234
+
+--- next.config.ts ---
+import type { NextConfig } from "next";
+const nextConfig: NextConfig = {};
+export default nextConfig;
+
+--- drizzle.config.json ---
+{
+  "out": "./drizzle",
+  "schema": "./src/db/schema.ts",
+  "dialect": "postgresql",
+  "dbCredentials": {
+    "url": "postgresql://neondb_owner:PASSWORD@ep-divine-shape-ascb2gpt.c-4.eu-central-1.aws.neon.tech/neondb?sslmode=require"
+  }
+}
+
+================================================================================
+الجزء 3: ملفات قاعدة البيانات (Drizzle ORM)
+================================================================================
+
+--- src/db/schema.ts ---
+import { pgTable, serial, integer, varchar, text, boolean, date, timestamp } from "drizzle-orm/pg-core";
+
+export const employees = pgTable("employees", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  jobTitle: varchar("job_title", { length: 255 }),
+  phone: varchar("phone", { length: 50 }),
+  workCycle: integer("work_cycle").notNull().default(12),
+  cycleType: varchar("cycle_type", { length: 20 }).notNull().default("fixed"),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const vacations = pgTable("vacations", {
+  id: serial("id").primaryKey(),
+  employeeId: integer("employee_id").notNull(),
+  workDays: integer("work_days").notNull(),
+  vacationDays: integer("vacation_days").notNull(),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  vacationStartDate: date("vacation_start_date", { mode: "string" }),
+  vacationEndDate: date("vacation_end_date", { mode: "string" }),
+  status: varchar("status", { length: 50 }).notNull().default("مجدولة"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const attendance = pgTable("attendance", {
+  id: serial("id").primaryKey(),
+  employeeId: integer("employee_id").notNull(),
+  date: date("date", { mode: "string" }).notNull(),
+  status: varchar("status", { length: 50 }).notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export type Employee = typeof employees.$inferSelect;
+export type Vacation = typeof vacations.$inferSelect;
+export type Attendance = typeof attendance.$inferSelect;
+
+--- src/db/index.ts ---
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import * as schema from "./schema";
+
+const databaseUrl = process.env.DATABASE_URL;
+
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required");
+}
+
+const globalForDb = globalThis as typeof globalThis & {
+  __arenaNextJsPostgresqlPool?: Pool;
+};
+
+export const pool =
+  globalForDb.__arenaNextJsPostgresqlPool ??
+  new Pool({
+    connectionString: databaseUrl,
+  });
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.__arenaNextJsPostgresqlPool = pool;
+}
+
+export const db = drizzle(pool, { schema });
+
+================================================================================
+الجزء 4: ملفات PWA (تطبيق الويب التقدمي)
+================================================================================
+
+--- public/manifest.json ---
+{
+  "name": "نظام إجازات قسم المساحة",
+  "short_name": "إجازات المساحة",
+  "description": "إدارة الحضور والإجازات التلقائية",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "lang": "ar",
+  "dir": "rtl",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
+
+--- public/sw.js ---
+const CACHE_NAME = "vacation-tracker-v1";
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(CACHE_NAME));
+  self.skipWaiting();
+});
+
+self.addEventListener("fetch", (event) => {
+  event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
+});
+
+--- src/app/layout.tsx ---
+import type { Metadata, Viewport } from "next";
+import type { ReactNode } from "react";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "نظام إجازات قسم المساحة",
+  description: "إدارة الحضور والإجازات التلقائية",
+  manifest: "/manifest.json",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#2563eb",
+};
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="ar" dir="rtl">
+      <head>
+        <link rel="manifest" href="/manifest.json" />
+        <meta name="apple-mobile-web-app-capable" content="yes" />
+      </head>
+      <body className="bg-slate-100 text-slate-900 antialiased">{children}</body>
+    </html>
+  );
+}
+
+================================================================================
+الجزء 5: APIs (واجهة البرمجة)
+================================================================================
+
+--- src/app/api/employees/route.ts ---
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { employees } from "@/db/schema";
+import { asc } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
+const VALID_CYCLE_TYPES = new Set(["fixed", "variable", "graduated"]);
+
+function normalizeCycleType(value: unknown): "fixed" | "variable" | "graduated" {
+  return typeof value === "string" && VALID_CYCLE_TYPES.has(value)
+    ? (value as "fixed" | "variable" | "graduated")
+    : "fixed";
+}
+
+function normalizeWorkCycle(value: unknown, cycleType: "fixed" | "variable" | "graduated") {
+  if (cycleType === "variable") return 12;
+  const parsed = Number(value);
+  return [12, 18, 25].includes(parsed) ? parsed : 12;
+}
+
+export async function GET() {
+  try {
+    const data = await db.select().from(employees).orderBy(asc(employees.id));
+    return NextResponse.json(data);
+  } catch (error) {
+    console.error("Employees GET error:", error);
+    return NextResponse.json({ error: "Failed to fetch employees" }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const jobTitle = typeof body.jobTitle === "string" ? body.jobTitle.trim() : "";
+    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    const cycleType = normalizeCycleType(body.cycleType);
+
+    if (!name) {
+      return NextResponse.json({ error: "Name is required" }, { status: 400 });
+    }
+
+    const result = await db
+      .insert(employees)
+      .values({
+        name,
+        jobTitle: jobTitle || null,
+        phone: phone || null,
+        workCycle: normalizeWorkCycle(body.workCycle, cycleType),
+        cycleType,
+      })
+      .returning();
+
+    return NextResponse.json(result[0], { status: 201 });
+  } catch (error) {
+    console.error("Employees POST error:", error);
+    return NextResponse.json({ error: "Failed to create employee" }, { status: 500 });
+  }
+}
+
+--- src/app/api/employees/[id]/route.ts ---
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { attendance, employees, vacations } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
+const VALID_CYCLE_TYPES = new Set(["fixed", "variable", "graduated"]);
+
+function normalizeCycleType(value: unknown): "fixed" | "variable" | "graduated" {
+  return typeof value === "string" && VALID_CYCLE_TYPES.has(value)
+    ? (value as "fixed" | "variable" | "graduated")
+    : "fixed";
+}
+
+function normalizeWorkCycle(value: unknown, cycleType: "fixed" | "variable" | "graduated") {
+  if (cycleType === "variable") return 12;
+  const parsed = Number(value);
+  return [12, 18, 25].includes(parsed) ? parsed : 12;
+}
+
+export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await params;
+    const employeeId = Number(id);
+
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      return NextResponse.json({ error: "Invalid employee id" }, { status: 400 });
+    }
+
+    const body = await req.json();
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const jobTitle = typeof body.jobTitle === "string" ? body.jobTitle.trim() : "";
+    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    const cycleType = normalizeCycleType(body.cycleType);
+
+    if (!name) {
+      return NextResponse.json({ error: "Name is required" }, { status: 400 });
+    }
+
+    const result = await db
+      .update(employees)
+      .set({ name, jobTitle: jobTitle || null, phone: phone || null, workCycle: normalizeWorkCycle(body.workCycle, cycleType), cycleType })
+      .where(eq(employees.id, employeeId))
+      .returning();
+
+    if (result.length === 0) {
+      return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+    }
+
+    return NextResponse.json(result[0]);
+  } catch (error) {
+    console.error("Employees PUT error:", error);
+    return NextResponse.json({ error: "Failed to update employee" }, { status: 500 });
+  }
+}
+
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await params;
+    const employeeId = Number(id);
+
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      return NextResponse.json({ error: "Invalid employee id" }, { status: 400 });
+    }
+
+    await db.delete(attendance).where(eq(attendance.employeeId, employeeId));
+    await db.delete(vacations).where(eq(vacations.employeeId, employeeId));
+
+    const deleted = await db.delete(employees).where(eq(employees.id, employeeId)).returning();
+
+    if (deleted.length === 0) {
+      return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+    }
+
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error("Employees DELETE error:", error);
+    return NextResponse.json({ error: "Failed to delete employee" }, { status: 500 });
+  }
+}
+
+--- src/app/api/vacations/route.ts ---
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { employees, vacations } from "@/db/schema";
+import { desc, eq } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
+function getVacationDays(workDays: number): number {
+  if (workDays >= 25) return 5;
+  if (workDays >= 18) return 4;
+  if (workDays >= 12) return 3;
+  return 0;
+}
+
+function isIsoDate(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+export async function GET() {
+  try {
+    const data = await db
+      .select({
+        id: vacations.id,
+        employeeId: vacations.employeeId,
+        employeeName: employees.name,
+        jobTitle: employees.jobTitle,
+        workDays: vacations.workDays,
+        vacationDays: vacations.vacationDays,
+        startDate: vacations.startDate,
+        endDate: vacations.endDate,
+        vacationStartDate: vacations.vacationStartDate,
+        vacationEndDate: vacations.vacationEndDate,
+        status: vacations.status,
+        notes: vacations.notes,
+        createdAt: vacations.createdAt,
+      })
+      .from(vacations)
+      .leftJoin(employees, eq(vacations.employeeId, employees.id))
+      .orderBy(desc(vacations.createdAt));
+
+    return NextResponse.json(data);
+  } catch (error) {
+    console.error("Vacations GET error:", error);
+    return NextResponse.json({ error: "Failed to fetch vacations" }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const employeeId = Number(body.employeeId);
+    const workDays = Number(body.workDays);
+    const startDate = body.startDate;
+    const endDate = body.endDate;
+    const vacationStartDate = body.vacationStartDate;
+    const vacationEndDate = body.vacationEndDate;
+    const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      return NextResponse.json({ error: "Invalid employee" }, { status: 400 });
+    }
+
+    if (!Number.isInteger(workDays) || workDays <= 0 || workDays > 365) {
+      return NextResponse.json({ error: "Invalid work days" }, { status: 400 });
+    }
+
+    if (!isIsoDate(startDate) || !isIsoDate(endDate)) {
+      return NextResponse.json({ error: "Invalid work dates" }, { status: 400 });
+    }
+
+    if (startDate > endDate) {
+      return NextResponse.json({ error: "Start date must be before end date" }, { status: 400 });
+    }
+
+    const employee = await db.select().from(employees).where(eq(employees.id, employeeId)).limit(1);
+    if (employee.length === 0) {
+      return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+    }
+
+    const result = await db
+      .insert(vacations)
+      .values({
+        employeeId,
+        workDays,
+        vacationDays: getVacationDays(workDays),
+        startDate,
+        endDate,
+        vacationStartDate: vacationStartDate || null,
+        vacationEndDate: vacationEndDate || null,
+        notes: notes || null,
+      })
+      .returning();
+
+    return NextResponse.json(result[0], { status: 201 });
+  } catch (error) {
+    console.error("Vacations POST error:", error);
+    return NextResponse.json({ error: "Failed to create vacation" }, { status: 500 });
+  }
+}
+
+--- src/app/api/attendance/bulk/route.ts ---
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { attendance } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
+const VALID_STATUSES = new Set([
+  "حاضر", "سهر", "عارضة حضور", "عارضة إجازة", "إجازة عارضة",
+  "إجازة مرضية", "إجازة رسمية", "إجازة سنوية", "غياب",
+  "بدون مرتب", "إجازة اعتيادية", "بدل سهرة",
+]);
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const records = Array.isArray(body.records)
+      ? (body.records as Array<{ employeeId: string | number; date: string; status: string }>)
+      : null;
+
+    if (!records) {
+      return NextResponse.json({ error: "Invalid records" }, { status: 400 });
+    }
+
+    const recordsToDelete: Array<{ employeeId: number; date: string }> = [];
+    const recordsToUpsert: Array<{ employeeId: number; date: string; status: string }> = [];
+
+    for (const record of records) {
+      const employeeId = Number(record.employeeId);
+      const date = typeof record.date === "string" ? record.date : "";
+      const status = typeof record.status === "string" ? record.status : "";
+
+      if (!Number.isInteger(employeeId) || employeeId <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return NextResponse.json({ error: "Invalid attendance row" }, { status: 400 });
+      }
+
+      if (!status) {
+        recordsToDelete.push({ employeeId, date });
+        continue;
+      }
+
+      if (!VALID_STATUSES.has(status)) {
+        return NextResponse.json({ error: `Invalid attendance status: ${status}` }, { status: 400 });
+      }
+
+      recordsToUpsert.push({ employeeId, date, status });
+    }
+
+    if (recordsToDelete.length > 0) {
+      await Promise.all(
+        recordsToDelete.map((record) =>
+          db.delete(attendance).where(and(eq(attendance.employeeId, record.employeeId), eq(attendance.date, record.date)))
+        )
+      );
+    }
+
+    if (recordsToUpsert.length > 0) {
+      await db
+        .insert(attendance)
+        .values(recordsToUpsert)
+        .onConflictDoUpdate({
+          target: [attendance.employeeId, attendance.date],
+          set: { status: "excluded.status" },
+        });
+    }
+
+    return NextResponse.json({ success: true, saved: recordsToUpsert.length, deleted: recordsToDelete.length });
+  } catch (error) {
+    console.error("Attendance bulk save error:", error);
+    return NextResponse.json({ error: "Failed to save attendance" }, { status: 500 });
+  }
+}
+
+--- src/app/api/health/route.ts ---
+import { db } from "@/db";
+import { sql } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
+export async function GET() {
+  try {
+    await db.execute(sql`select 1`);
+    return Response.json({ ok: true });
+  } catch {
+    return Response.json({ ok: false }, { status: 500 });
+  }
+}
+
+================================================================================
+الجزء 6: ملف Excel النظام الكامل
+================================================================================
+
+الملف جاهز للتنزيل من:
+https://3000-iw1tkdaxsnn37i6cns5iu.e2b.app/نظام_إجازات_قسم_المساحة.xlsx
+
+أو من تبويب الإعدادات (كلمة المرور: 1234) → تنزيل ملف Excel
+
+المحتويات:
+1. صفحة الإعدادات - الموظفين والقواعد
+2. شيت الحضور اليومي - مع Dropdown و حسابات تلقائية
+3. التراكر - حساب الإجازات تلقائياً حسب القواعد
+4. الإجازات النظامية - جدول كامل
+5. التقارير الشاملة - ملخص شامل
+
+الأنواع المدعومة:
+- حاضر ✅
+- سهر 🌃
+- عارضة حضور 🟡
+- عارضة إجازة ️
+- إجازة مرضية 
+- إجازة رسمية 🏛️
+- إجازة سنوية 🎉
+- غياب ❌
+- بدون مرتب 💰
+- إجازة اعتيادية 🏠
+- بدل سهرة 🌙
+
+================================================================================
+الجزء 7: قواعد نظام الإجازات
+================================================================================
+
+النظام العادي (المتدرج):
+- المرحلة 1: أول 12 يوم → 3 أيام إجازة
+- المرحلة 2: من 13-18 يوم → كل 4.5 يوم = 1 إجازة
+- المرحلة 3: من 19-25 يوم → كل 5 أيام = 1 إجازة
+- المرحلة 4: من 26+ يوم → كل 5 أيام = 1 إجازة
+
+قواعد خاصة:
+- الغياب: كل يوم غياب يخصم 2 يوم من الحضور
+- السهر: يضيف يوم حضور + يوم بدل سهرة
+- بدل سهرة: يخصم من رصيد بدل السهرة
+- عارضة حضور: تحسب كحضور
+- عارضة إجازة: تحسب كإجازة مأخوذة
+
+================================================================================
+الجزء 8: خطوات النشر الدائم
+================================================================================
+
+1. إنشاء حساب GitHub: https://github.com
+2. إنشاء Repository: vacation-tracker
+3. رفع الأكواد باستخدام GitHub Desktop
+4. إنشاء حساب Neon: https://neon.tech
+5. إنشاء Database والحصول على DATABASE_URL
+6. إنشاء حساب Vercel: https://vercel.com
+7. استيراد المشروع من GitHub
+8. إضافة Environment Variables:
+   - DATABASE_URL
+   - SETTINGS_PASSWORD=1234
+9. Deploy
+
+للحصول على APK:
+1. PWABuilder: https://www.pwabuilder.com
+2. الصق رابط Vercel
+3. Package for stores → Android
+4. Download APK
+
+================================================================================
+روابط مهمة
+================================================================================
+
+المعاينة: https://3000-iw1tkdaxsnn37i6cns5iu.e2b.app
+GitHub: https://github.com
+Vercel: https://vercel.com
+Neon: https://neon.tech
+PWABuilder: https://www.pwabuilder.com
+GitHub Desktop: https://desktop.github.com
+
+================================================================================
+كلمة مرور الإعدادات: 1234
+================================================================================
+

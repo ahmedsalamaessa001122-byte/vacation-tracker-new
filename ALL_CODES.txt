@@ -1,0 +1,397 @@
+================================================================================
+                    نظام إجازات قسم المساحة - جميع الأكواد
+================================================================================
+
+الجزء الأول: ملف Excel النظام الكامل
+الجزء الثاني: الأكواد البرمجية للتطبيق
+الجزء الثالث: خطوات النشر
+
+================================================================================
+الجزء الأول: ملف Excel - نظام إجازات قسم المساحة
+================================================================================
+
+الملف جاهز للتنزيل من:
+https://3000-ijcdulxnp25nsaoru6lk7.e2b.app/نظام_إجازات_قسم_المساحة.xlsx
+
+أو من تبويب الإعدادات (كلمة المرور: 1234) → تنزيل ملف Excel
+
+المحتويات:
+1. صفحة الإعدادات - الموظفين والقواعد
+2. شيت الحضور اليومي - مع Dropdown و حسابات تلقائية
+3. التراكر - حساب الإجازات تلقائياً حسب القواعد
+4. الإجازات النظامية - جدول كامل
+5. التقارير الشاملة - ملخص شامل
+
+================================================================================
+الجزء الثاني: الأكواد البرمجية للتطبيق
+================================================================================
+
+--- ملف src/db/schema.ts ---
+import { pgTable, serial, integer, varchar, text, boolean, date, timestamp } from "drizzle-orm/pg-core";
+
+export const employees = pgTable("employees", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  jobTitle: varchar("job_title", { length: 255 }),
+  phone: varchar("phone", { length: 50 }),
+  workCycle: integer("work_cycle").notNull().default(12),
+  cycleType: varchar("cycle_type", { length: 20 }).notNull().default("fixed"),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const vacations = pgTable("vacations", {
+  id: serial("id").primaryKey(),
+  employeeId: integer("employee_id").notNull(),
+  workDays: integer("work_days").notNull(),
+  vacationDays: integer("vacation_days").notNull(),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  vacationStartDate: date("vacation_start_date", { mode: "string" }),
+  vacationEndDate: date("vacation_end_date", { mode: "string" }),
+  status: varchar("status", { length: 50 }).notNull().default("مجدولة"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const attendance = pgTable("attendance", {
+  id: serial("id").primaryKey(),
+  employeeId: integer("employee_id").notNull(),
+  date: date("date", { mode: "string" }).notNull(),
+  status: varchar("status", { length: 50 }).notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export type Employee = typeof employees.$inferSelect;
+export type Vacation = typeof vacations.$inferSelect;
+export type Attendance = typeof attendance.$inferSelect;
+
+--- ملف src/db/index.ts ---
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import * as schema from "./schema";
+
+const databaseUrl = process.env.DATABASE_URL;
+
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required");
+}
+
+const globalForDb = globalThis as typeof globalThis & {
+  __arenaNextJsPostgresqlPool?: Pool;
+};
+
+export const pool =
+  globalForDb.__arenaNextJsPostgresqlPool ??
+  new Pool({
+    connectionString: databaseUrl,
+  });
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.__arenaNextJsPostgresqlPool = pool;
+}
+
+export const db = drizzle(pool, { schema });
+
+--- ملف src/app/api/tracker/route.ts ---
+import { NextResponse } from "next/server";
+import { db } from "@/db";
+import { attendance, employees, vacations } from "@/db/schema";
+
+export const dynamic = "force-dynamic";
+
+const TIERS = [
+  { width: 6, rate: 4.5, label: "المرحلة 2 (من 13-18 يوم • كل 4.5 أيام = 1 إجازة)" },
+  { width: 7, rate: 5, label: "المرحلة 3 (من 19-25 يوم • كل 5 أيام = 1 إجازة)" },
+  { width: Number.POSITIVE_INFINITY, rate: 5, label: "المرحلة 4 (من 26 فأكثر • كل 5 أيام = 1 إجازة)" },
+] as const;
+
+function computeGraduatedVacation(totalPresent: number) {
+  if (totalPresent < 12) {
+    return {
+      earnedVacation: 0,
+      currentTierIdx: 0,
+      currentTierLabel: "المرحلة 1 (أول 12 يوم • 3 أيام إجازة)",
+      daysInCurrentTier: totalPresent,
+      daysNeededInTier: 12,
+      daysToNextVacation: 12 - totalPresent,
+      currentRate: 12,
+    };
+  }
+
+  let earned = 3;
+  let remainingDays = totalPresent - 12;
+  let currentTierIdx = 0;
+  let daysInCurrentTier = 0;
+  let daysNeededInTier: number = TIERS[0].rate;
+  let currentRate: number = TIERS[0].rate;
+  let currentTierLabel: string = TIERS[0].label;
+
+  for (let i = 0; i < TIERS.length; i++) {
+    const tier = TIERS[i];
+    const isLastTier = i === TIERS.length - 1;
+
+    if (remainingDays < tier.width || isLastTier) {
+      currentTierIdx = i + 1;
+      daysNeededInTier = tier.rate;
+      currentRate = tier.rate;
+      currentTierLabel = tier.label;
+
+      const fullVacationsInTier = Math.floor(remainingDays / tier.rate);
+      earned += fullVacationsInTier;
+      daysInCurrentTier = Number((remainingDays - fullVacationsInTier * tier.rate).toFixed(2));
+      break;
+    }
+
+    earned += Math.floor(tier.width / tier.rate);
+    remainingDays -= tierWidth;
+  }
+
+  return {
+    earnedVacation: earned,
+    currentTierIdx,
+    currentTierLabel,
+    daysInCurrentTier,
+    daysNeededInTier,
+    daysToNextVacation: Number((Math.max(0, daysNeededInTier - daysInCurrentTier)).toFixed(2)),
+    currentRate,
+  };
+}
+
+function computeVariableVacation(totalPresent: number) {
+  const stages = [
+    { workDays: 12, vacationDays: 3, label: "مرحلة 1 (12 يوم)" },
+    { workDays: 18, vacationDays: 4, label: "مرحلة 2 (18 يوم)" },
+    { workDays: 25, vacationDays: 5, label: "مرحلة 3 (25 يوم)" },
+  ] as const;
+
+  const superCycleTotal = stages.reduce((sum, stage) => sum + stage.workDays, 0);
+  const superCycleVac = stages.reduce((sum, stage) => sum + stage.vacationDays, 0);
+  const completedSuper = Math.floor(totalPresent / superCycleTotal);
+  const position = totalPresent % superCycleTotal;
+
+  let currentStage = 0;
+  let cumulative = 0;
+
+  for (let i = 0; i < stages.length; i++) {
+    if (position < cumulative + stages[i].workDays) {
+      currentStage = i;
+      break;
+    }
+    cumulative += stages[i].workDays;
+    if (i === stages.length - 1) currentStage = i;
+  }
+
+  const stage = stages[currentStage];
+  const daysInto = position - cumulative;
+  const isStageComplete = daysInto >= stage.workDays;
+
+  let earned = completedSuper * superCycleVac;
+  for (let i = 0; i < currentStage; i++) earned += stages[i].vacationDays;
+  if (isStageComplete) earned += stage.vacationDays;
+
+  return {
+    currentStage,
+    currentStageLabel: stage.label,
+    workCycle: stage.workDays,
+    vacDaysPerCycle: stage.vacationDays,
+    completedStages: completedSuper * stages.length + currentStage + (isStageComplete ? 1 : 0),
+    completedSuperCycles: completedSuper,
+    earnedVacationDays: earned,
+    currentCycleDays: daysInto,
+    daysToNextVacation: isStageComplete ? 0 : stage.workDays - daysInto,
+    isStageComplete,
+    superCyclePosition: position,
+    progressPct: stage.workDays > 0 ? Math.min((daysInto / stage.workDays) * 100, 100) : 0,
+  };
+}
+
+export async function GET() {
+  try {
+    const [employeeRows, attendanceRows, vacationRows] = await Promise.all([
+      db.select().from(employees).orderBy(employees.id),
+      db.select().from(attendance),
+      db.select().from(vacations),
+    ]);
+
+    const attendanceByEmployee = new Map<number, typeof attendanceRows>();
+    for (const row of attendanceRows) {
+      const list = attendanceByEmployee.get(row.employeeId) ?? [];
+      list.push(row);
+      attendanceByEmployee.set(row.employeeId, list);
+    }
+
+    const vacationsByEmployee = new Map<number, typeof vacationRows>();
+    for (const row of vacationRows) {
+      const list = vacationsByEmployee.get(row.employeeId) ?? [];
+      list.push(row);
+      vacationsByEmployee.set(row.employeeId, list);
+    }
+
+    const trackerData = employeeRows.map((emp) => {
+      const allAttendance = attendanceByEmployee.get(emp.id) ?? [];
+      const employeeVacations = vacationsByEmployee.get(emp.id) ?? [];
+
+      const presentRecords = allAttendance.filter((row) => row.status === "حاضر");
+      const saharRecords = allAttendance.filter((row) => row.status === "سهر");
+      const casualPresentRecords = allAttendance.filter((row) => row.status === "عارضة حضور");
+      const casualVacationRecords = allAttendance.filter((row) => row.status === "عارضة إجازة" || row.status === "إجازة عارضة");
+      const sickLeaveRecords = allAttendance.filter((row) => row.status === "إجازة مرضية");
+      const absentRecords = allAttendance.filter((row) => row.status === "غياب");
+      const unpaidLeaveRecords = allAttendance.filter((row) => row.status === "بدون مرتب");
+      const overtimeLeaveRecords = allAttendance.filter((row) => row.status === "بدل سهرة");
+      const regularVacationRecords = allAttendance.filter((row) => row.status === "إجازة اعتيادية");
+      const officialLeaveRecords = allAttendance.filter((row) => row.status === "إجازة رسمية");
+      const annualLeaveRecords = allAttendance.filter((row) => row.status === "إجازة سنوية");
+
+      const casualPresentCredit = casualPresentRecords.length;
+      const casualVacationDebit = casualVacationRecords.length;
+      const absentPenalty = absentRecords.length * 2;
+      const effectivePresent = Math.max(0, presentRecords.length + saharRecords.length + casualPresentCredit - absentPenalty);
+      const saharBalance = saharRecords.length - overtimeLeaveRecords.length;
+      const vacationDaysTaken = employeeVacations.reduce((sum, row) => sum + (row.vacationDays || 0), 0) + regularVacationRecords.length + casualVacationDebit;
+
+      const baseStats = {
+        employeeId: emp.id,
+        name: emp.name,
+        jobTitle: emp.jobTitle,
+        phone: emp.phone,
+        totalPresent: effectivePresent,
+        casualPresentDays: casualPresentRecords.length,
+        casualVacationDays: casualVacationRecords.length,
+        sickLeave: sickLeaveRecords.length,
+        absent: absentRecords.length,
+        unpaidLeave: unpaidLeaveRecords.length,
+        nightOvertime: overtimeLeaveRecords.length,
+        saharDays: saharRecords.length,
+        saharBalance,
+        casualPresentCredit,
+        casualVacationDebit,
+        absentPenalty,
+        officialLeave: officialLeaveRecords.length,
+        annualLeave: annualLeaveRecords.length,
+        vacationDaysTaken,
+      };
+
+      if (emp.cycleType === "graduated") {
+        const graduated = computeGraduatedVacation(effectivePresent);
+        return {
+          ...baseStats,
+          workCycle: graduated.currentRate,
+          vacDaysPerCycle: 1,
+          cycleType: "graduated" as const,
+          currentStage: graduated.currentTierIdx,
+          currentStageLabel: graduated.currentTierLabel,
+          completedStages: graduated.earnedVacation,
+          completedSuperCycles: 0,
+          completedCycles: graduated.earnedVacation,
+          earnedVacationDays: graduated.earnedVacation,
+          vacationBalance: graduated.earnedVacation - vacationDaysTaken,
+          currentCycleDays: graduated.daysInCurrentTier,
+          daysToNextVacation: graduated.daysToNextVacation,
+          isStageComplete: graduated.daysNeededInTier > 0 && graduated.daysInCurrentTier >= graduated.daysNeededInTier,
+          superCyclePosition: effectivePresent,
+          progressPct: graduated.currentTierIdx === 0 ? Math.min((effectivePresent / 12) * 100, 100) : Math.min((graduated.daysInCurrentTier / graduated.daysNeededInTier) * 100, 100),
+        };
+      }
+
+      return { ...baseStats, cycleType: "fixed" as const };
+    });
+
+    return NextResponse.json(trackerData);
+  } catch (error) {
+    console.error("Tracker error:", error);
+    return NextResponse.json({ error: "Failed to fetch tracker data" }, { status: 500 });
+  }
+}
+
+--- ملف public/manifest.json ---
+{
+  "name": "نظام إجازات قسم المساحة",
+  "short_name": "إجازات المساحة",
+  "description": "إدارة الحضور والإجازات التلقائية",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "lang": "ar",
+  "dir": "rtl",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
+
+--- ملف public/sw.js ---
+const CACHE_NAME = "vacation-tracker-v1";
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(CACHE_NAME));
+  self.skipWaiting();
+});
+
+self.addEventListener("fetch", (event) => {
+  event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
+});
+
+--- ملف src/app/layout.tsx ---
+import type { Metadata, Viewport } from "next";
+import type { ReactNode } from "react";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "نظام إجازات قسم المساحة",
+  description: "إدارة الحضور والإجازات التلقائية",
+  manifest: "/manifest.json",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#2563eb",
+};
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="ar" dir="rtl">
+      <head>
+        <link rel="manifest" href="/manifest.json" />
+        <meta name="apple-mobile-web-app-capable" content="yes" />
+      </head>
+      <body className="bg-slate-100 text-slate-900 antialiased">{children}</body>
+    </html>
+  );
+}
+
+================================================================================
+الجزء الثالث: خطوات النشر الدائم
+================================================================================
+
+1. إنشاء حساب على GitHub: https://github.com
+2. إنشاء Repository جديد باسم: vacation-tracker
+3. رفع الأكواد باستخدام GitHub Desktop
+4. إنشاء حساب على Vercel: https://vercel.com
+5. استيراد المشروع من GitHub
+6. إضافة Environment Variables:
+   - DATABASE_URL = رابط قاعدة البيانات من Neon
+   - SETTINGS_PASSWORD = 1234
+7. الضغط على Deploy
+
+رابط Neon لقاعدة البيانات: https://neon.tech
+
+================================================================================
+روابط مهمة
+================================================================================
+
+المعاينة: https://3000-ijcdulxnp25nsaoru6lk7.e2b.app
+GitHub: https://github.com
+Vercel: https://vercel.com
+Neon Database: https://neon.tech
+PWABuilder: https://www.pwabuilder.com
+
+================================================================================
+كلمة مرور الإعدادات: 1234
+================================================================================
+
